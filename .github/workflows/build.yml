@@ -1,0 +1,39 @@
+name: Build BikeShifter ASI
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build-asi:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup MSVC x86 (32-bit for GTA SA 1.0 US)
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x86
+
+      - name: Compile BikeShifter.asi
+        shell: cmd
+        run: |
+          if not exist build mkdir build
+          cl /nologo /LD /O2 /MT /std:c++17 /EHsc /DUNICODE /D_UNICODE /DWIN32 src\BikeShifter.cpp /Fo:build\ /Fe:build\BikeShifter.asi user32.lib gdi32.lib kernel32.lib
+
+      - name: Package release files
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item build\BikeShifter.asi dist\
+          Copy-Item BikeShifter.ini dist\
+          Copy-Item README.md dist\
+
+      - name: Upload BikeShifter.asi artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: BikeShifter-ASI
+          path: dist/
