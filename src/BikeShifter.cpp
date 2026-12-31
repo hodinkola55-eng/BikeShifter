@@ -16,67 +16,108 @@
 #include <cwchar>
 #include <cstdarg>
 #include <algorithm>
-#include <string>
 
 // ============================================================================
-//  BikeShifter v1.1 for GTA: San Andreas 1.0 US (14,383,616 bytes / 13.7 MB)
-//  Windows 7+ compatible, full diagnostic BikeShifter.log
-//  Shifting: Mouse Wheel Up/Down (or E/Q), Clutch: Left Shift, Mode: G
+//  BikeShifter v1.2 for GTA: San Andreas 1.0 US (14,383,616 bytes / 13.7 MB)
+//  100% pure Win32 logging & paths (no global std::string, no loader-lock hang)
+//  Windows 7 SP1+ compatible
 // ============================================================================
 
-static std::string g_dirPath;
-static std::string g_iniPath;
-static std::string g_logPath;
-static CRITICAL_SECTION g_logLock;
-static bool g_logLockInit = false;
-
-static void LogMsg(const char* fmt, ...) {
-    if (g_logPath.empty()) return;
-    if (g_logLockInit) EnterCriticalSection(&g_logLock);
-    FILE* f = std::fopen(g_logPath.c_str(), "a");
-    if (f) {
-        SYSTEMTIME st{};
-        GetLocalTime(&st);
-        std::fprintf(f, "[%02d:%02d:%02d.%03d] ", st.wHour, st.wMinute, st.wSecond, st.wMilliseconds);
-        va_list ap;
-        va_start(ap, fmt);
-        std::vfprintf(f, fmt, ap);
-        va_end(ap);
-        std::fputc('\n', f);
-        std::fclose(f);
-    }
-    if (g_logLockInit) LeaveCriticalSection(&g_logLock);
-}
+static char g_dirPath[MAX_PATH] = {0};
+static char g_iniPath[MAX_PATH] = {0};
+static char g_logPath[MAX_PATH] = {0};
+static CRITICAL_SECTION g_lock;
+static volatile bool g_running = false;
+static HANDLE g_workerThread = nullptr;
 
 static void InitPaths(HMODULE selfMod) {
-    char path[MAX_PATH]{};
-    GetModuleFileNameA(selfMod, path, MAX_PATH);
-    std::string p(path);
-    size_t slash = p.find_last_of("\\/");
-    g_dirPath = (slash != std::string::npos) ? p.substr(0, slash + 1) : "";
-    g_iniPath = g_dirPath + "BikeShifter.ini";
-    g_logPath = g_dirPath + "BikeShifter.log";
+    char path[MAX_PATH] = {0};
+    DWORD len = GetModuleFileNameA(selfMod, path, MAX_PATH - 1);
+    if (len == 0) return;
+    char* lastSlash = nullptr;
+    for (DWORD i = 0; i < len; ++i) {
+        if (path[i] == '\\' || path[i] == '/') lastSlash = &path[i];
+    }
+    if (lastSlash) {
+        size_t dirLen = static_cast<size_t>((lastSlash - path) + 1);
+        if (dirLen >= MAX_PATH) dirLen = MAX_PATH - 1;
+        memcpy(g_dirPath, path, dirLen);
+        g_dirPath[dirLen] = '\0';
+    } else {
+        g_dirPath[0] = '\0';
+    }
+    wsprintfA(g_iniPath, "%sBikeShifter.ini", g_dirPath);
+    wsprintfA(g_logPath, "%sBikeShifter.log", g_dirPath);
+}
+
+static void LogRaw(const char* text, DWORD bytes, bool truncate) {
+    if (g_logPath[0] == '\0') return;
+    HANDLE h = CreateFileA(
+        g_logPath,
+        GENERIC_WRITE,
+        FILE_SHARE_READ | FILE_SHARE_WRITE,
+        nullptr,
+        truncate ? CREATE_ALWAYS : OPEN_ALWAYS,
+        FILE_ATTRIBUTE_NORMAL,
+        nullptr);
+    if (h != INVALID_HANDLE_VALUE) {
+        if (!truncate) SetFilePointer(h, 0, nullptr, FILE_END);
+        DWORD written = 0;
+        WriteFile(h, text, bytes, &written, nullptr);
+        CloseHandle(h);
+    }
+}
+
+static void LogMsg(const char* fmt, ...) {
+    if (g_logPath[0] == '\0') return;
+    char body[512];
+    va_list ap;
+    va_start(ap, fmt);
+    int n = _vsnprintf_s(body, sizeof(body), _TRUNCATE, fmt, ap);
+    va_end(ap);
+    if (n < 0) n = static_cast<int>(strlen(body));
+
+    SYSTEMTIME st{};
+    GetLocalTime(&st);
+    char line[600];
+    int m = _snprintf_s(line, sizeof(line), _TRUNCATE,
+                        "[%02u:%02u:%02u.%03u] %s\r\n",
+                        st.wHour, st.wMinute, st.wSecond, st.wMilliseconds, body);
+    if (m > 0) LogRaw(line, static_cast<DWORD>(m), false);
+}
+
+// Exported test helper for rundll32 verification
+extern "C" __declspec(dllexport) void CALLBACK Test(HWND, HINSTANCE, LPSTR, int) {
+    LogMsg("rundll32 Test() called successfully! BikeShifter v1.2 works on this Windows.");
+    MessageBoxA(nullptr, "BikeShifter v1.2 loaded OK on Windows 7!\nNow launch GTA San Andreas.", "BikeShifter", MB_OK | MB_ICONINFORMATION);
 }
 
 namespace SA {
-    // Verified GTA SA 1.0 US addresses
     static constexpr uintptr_t ADDR_FIND_PLAYER_VEHICLE = 0x56E0D0;
-
-    // Verified CPhysical / CVehicle offsets (1.0 US)
-    static constexpr size_t OFF_VEC_MOVE_SPEED    = 0x44;   // float[3]
-    static constexpr size_t OFF_GAS_PEDAL         = 0x49C;  // float (0..1)
-    static constexpr size_t OFF_BRAKE_PEDAL       = 0x4A0;  // float (0..1)
-    static constexpr size_t OFF_CURRENT_GEAR      = 0x4B4;  // uint8_t
-    static constexpr size_t OFF_VEHICLE_CLASS     = 0x590;  // int32_t
-    static constexpr size_t OFF_VEHICLE_SUBCLASS  = 0x594;  // int32_t
-
-    static constexpr int32_t SUBCLASS_BIKE = 9;
-    static constexpr int32_t SUBCLASS_BMX  = 10;
-    static constexpr int32_t SUBCLASS_QUAD = 1;
+    static constexpr size_t OFF_VEC_MOVE_SPEED    = 0x44;
+    static constexpr size_t OFF_GAS_PEDAL         = 0x49C;
+    static constexpr size_t OFF_BRAKE_PEDAL       = 0x4A0;
+    static constexpr size_t OFF_CURRENT_GEAR      = 0x4B4;
+    static constexpr size_t OFF_VEHICLE_SUBCLASS  = 0x594;
+    static constexpr int32_t SUBCLASS_BIKE        = 9;
 
     using FindPlayerVehicle_t = void* (__cdecl*)(int, bool);
 
+    inline bool IsInGtaProcess() {
+        return GetModuleHandleA("gta_sa.exe") != nullptr;
+    }
+
+    inline bool IsReadable(uintptr_t addr, size_t size) {
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (VirtualQuery(reinterpret_cast<LPCVOID>(addr), &mbi, sizeof(mbi)) == 0) return false;
+        if (mbi.State != MEM_COMMIT) return false;
+        if (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) return false;
+        uintptr_t end = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
+        return (addr + size) <= end;
+    }
+
     inline void* FindPlayerVehicle(int playerId = -1, bool includeRemote = false) {
+        if (!IsInGtaProcess() || !IsReadable(ADDR_FIND_PLAYER_VEHICLE, 16)) return nullptr;
         __try {
             return reinterpret_cast<FindPlayerVehicle_t>(ADDR_FIND_PLAYER_VEHICLE)(playerId, includeRemote);
         } __except (EXCEPTION_EXECUTE_HANDLER) {
@@ -90,7 +131,7 @@ namespace SA {
 
     inline float GetSpeedKmh(void* veh) {
         const float* v = reinterpret_cast<const float*>(reinterpret_cast<uint8_t*>(veh) + OFF_VEC_MOVE_SPEED);
-        float len = std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+        float len = sqrtf(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
         return len * 180.0f;
     }
 
@@ -99,7 +140,9 @@ namespace SA {
     }
 
     inline void SetGas(void* veh, float val) {
-        *reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(veh) + OFF_GAS_PEDAL) = std::clamp(val, 0.0f, 1.0f);
+        if (val < 0.0f) val = 0.0f;
+        if (val > 1.0f) val = 1.0f;
+        *reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(veh) + OFF_GAS_PEDAL) = val;
     }
 
     inline float GetBrake(void* veh) {
@@ -111,9 +154,6 @@ namespace SA {
     }
 }
 
-// ============================================================================
-//  Config (BikeShifter.ini)
-// ============================================================================
 struct Config {
     bool useMouseWheel   = true;
     bool invertWheel     = false;
@@ -127,16 +167,7 @@ struct Config {
     int keyToggleMode    = 'G';
     int keyToggleHud     = VK_F7;
 
-    float maxSpeedGear[7] = {
-        0.0f,   // N
-        68.0f,  // 1
-        105.0f, // 2
-        142.0f, // 3
-        178.0f, // 4
-        212.0f, // 5
-        245.0f  // 6
-    };
-
+    float maxSpeedGear[7] = { 0.0f, 68.0f, 105.0f, 142.0f, 178.0f, 212.0f, 245.0f };
     float redlineRpm       = 11500.0f;
     float idleRpm          = 1350.0f;
     float limiterStartPct  = 0.90f;
@@ -151,64 +182,69 @@ struct Config {
 static Config g_cfg;
 
 static int GetIniInt(const char* sec, const char* key, int def) {
-    return GetPrivateProfileIntA(sec, key, def, g_iniPath.c_str());
+    return GetPrivateProfileIntA(sec, key, def, g_iniPath);
 }
 
 static float GetIniFloat(const char* sec, const char* key, float def) {
-    char buf[64]{};
-    char defBuf[64]{};
-    std::snprintf(defBuf, sizeof(defBuf), "%.3f", def);
-    GetPrivateProfileStringA(sec, key, defBuf, buf, sizeof(buf), g_iniPath.c_str());
-    return static_cast<float>(std::atof(buf));
+    char buf[64] = {0};
+    char defBuf[64] = {0};
+    _snprintf_s(defBuf, sizeof(defBuf), _TRUNCATE, "%.3f", def);
+    GetPrivateProfileStringA(sec, key, defBuf, buf, sizeof(buf), g_iniPath);
+    return static_cast<float>(atof(buf));
+}
+
+static float ClampF(float v, float lo, float hi) {
+    if (v < lo) return lo;
+    if (v > hi) return hi;
+    return v;
 }
 
 static void WriteDefaultIni() {
     const char* content =
-        "; BikeShifter v1.1 - GTA SA 1.0 US (13.7 MB)\n"
-        "[Controls]\n"
-        "UseMouseWheel=1\n"
-        "InvertWheel=0\n"
-        "KeyShiftUp=69\n"
-        "KeyShiftDown=81\n"
-        "KeyClutch=160\n"
-        "KeyToggleMode=71\n"
-        "KeyToggleHud=118\n"
-        "\n"
-        "[Gearbox]\n"
-        "BikesOnly=1\n"
-        "StartManual=1\n"
-        "Gear1MaxKmh=68.0\n"
-        "Gear2MaxKmh=105.0\n"
-        "Gear3MaxKmh=142.0\n"
-        "Gear4MaxKmh=178.0\n"
-        "Gear5MaxKmh=212.0\n"
-        "Gear6MaxKmh=245.0\n"
-        "IdleRpm=1350.0\n"
-        "RedlineRpm=11500.0\n"
-        "LimiterStartPct=0.90\n"
-        "ShiftCutSeconds=0.085\n"
-        "EngineBrakeForce=0.20\n"
-        "\n"
-        "[HUD]\n"
-        "ShowHud=1\n"
-        "OffsetX=36\n"
-        "OffsetY=44\n"
-        "Scale=1.0\n";
-    FILE* f = std::fopen(g_iniPath.c_str(), "w");
-    if (f) {
-        std::fputs(content, f);
-        std::fclose(f);
+        "; BikeShifter v1.2 - GTA SA 1.0 US (13.7 MB)\r\n"
+        "[Controls]\r\n"
+        "UseMouseWheel=1\r\n"
+        "InvertWheel=0\r\n"
+        "KeyShiftUp=69\r\n"
+        "KeyShiftDown=81\r\n"
+        "KeyClutch=160\r\n"
+        "KeyToggleMode=71\r\n"
+        "KeyToggleHud=118\r\n"
+        "\r\n"
+        "[Gearbox]\r\n"
+        "BikesOnly=1\r\n"
+        "StartManual=1\r\n"
+        "Gear1MaxKmh=68.0\r\n"
+        "Gear2MaxKmh=105.0\r\n"
+        "Gear3MaxKmh=142.0\r\n"
+        "Gear4MaxKmh=178.0\r\n"
+        "Gear5MaxKmh=212.0\r\n"
+        "Gear6MaxKmh=245.0\r\n"
+        "IdleRpm=1350.0\r\n"
+        "RedlineRpm=11500.0\r\n"
+        "LimiterStartPct=0.90\r\n"
+        "ShiftCutSeconds=0.085\r\n"
+        "EngineBrakeForce=0.20\r\n"
+        "\r\n"
+        "[HUD]\r\n"
+        "ShowHud=1\r\n"
+        "OffsetX=36\r\n"
+        "OffsetY=44\r\n"
+        "Scale=1.0\r\n";
+    HANDLE h = CreateFileA(g_iniPath, GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h != INVALID_HANDLE_VALUE) {
+        DWORD w = 0;
+        WriteFile(h, content, static_cast<DWORD>(strlen(content)), &w, nullptr);
+        CloseHandle(h);
     }
 }
 
 static void LoadConfig() {
-    DWORD attrs = GetFileAttributesA(g_iniPath.c_str());
-    if (attrs == INVALID_FILE_ATTRIBUTES) {
+    if (GetFileAttributesA(g_iniPath) == INVALID_FILE_ATTRIBUTES) {
         WriteDefaultIni();
         LogMsg("Created default BikeShifter.ini");
         return;
     }
-
     g_cfg.useMouseWheel    = GetIniInt("Controls", "UseMouseWheel", 1) != 0;
     g_cfg.invertWheel      = GetIniInt("Controls", "InvertWheel", 0) != 0;
     g_cfg.keyShiftUp       = GetIniInt("Controls", "KeyShiftUp", 'E');
@@ -219,33 +255,27 @@ static void LoadConfig() {
 
     g_cfg.bikesOnly        = GetIniInt("Gearbox", "BikesOnly", 1) != 0;
     g_cfg.startManual      = GetIniInt("Gearbox", "StartManual", 1) != 0;
-    g_cfg.maxSpeedGear[1]  = std::max(25.0f, GetIniFloat("Gearbox", "Gear1MaxKmh", 68.0f));
-    g_cfg.maxSpeedGear[2]  = std::max(45.0f, GetIniFloat("Gearbox", "Gear2MaxKmh", 105.0f));
-    g_cfg.maxSpeedGear[3]  = std::max(70.0f, GetIniFloat("Gearbox", "Gear3MaxKmh", 142.0f));
-    g_cfg.maxSpeedGear[4]  = std::max(95.0f, GetIniFloat("Gearbox", "Gear4MaxKmh", 178.0f));
-    g_cfg.maxSpeedGear[5]  = std::max(120.0f, GetIniFloat("Gearbox", "Gear5MaxKmh", 212.0f));
-    g_cfg.maxSpeedGear[6]  = std::max(145.0f, GetIniFloat("Gearbox", "Gear6MaxKmh", 245.0f));
-    g_cfg.idleRpm          = std::clamp(GetIniFloat("Gearbox", "IdleRpm", 1350.0f), 600.0f, 3000.0f);
-    g_cfg.redlineRpm       = std::clamp(GetIniFloat("Gearbox", "RedlineRpm", 11500.0f), 5000.0f, 18000.0f);
-    g_cfg.limiterStartPct  = std::clamp(GetIniFloat("Gearbox", "LimiterStartPct", 0.90f), 0.75f, 0.99f);
-    g_cfg.shiftCutSeconds  = std::clamp(GetIniFloat("Gearbox", "ShiftCutSeconds", 0.085f), 0.0f, 0.35f);
-    g_cfg.engineBrakeForce = std::clamp(GetIniFloat("Gearbox", "EngineBrakeForce", 0.20f), 0.0f, 0.6f);
+    g_cfg.maxSpeedGear[1]  = ClampF(GetIniFloat("Gearbox", "Gear1MaxKmh", 68.0f), 25.0f, 400.0f);
+    g_cfg.maxSpeedGear[2]  = ClampF(GetIniFloat("Gearbox", "Gear2MaxKmh", 105.0f), 45.0f, 450.0f);
+    g_cfg.maxSpeedGear[3]  = ClampF(GetIniFloat("Gearbox", "Gear3MaxKmh", 142.0f), 70.0f, 500.0f);
+    g_cfg.maxSpeedGear[4]  = ClampF(GetIniFloat("Gearbox", "Gear4MaxKmh", 178.0f), 95.0f, 550.0f);
+    g_cfg.maxSpeedGear[5]  = ClampF(GetIniFloat("Gearbox", "Gear5MaxKmh", 212.0f), 120.0f, 600.0f);
+    g_cfg.maxSpeedGear[6]  = ClampF(GetIniFloat("Gearbox", "Gear6MaxKmh", 245.0f), 145.0f, 650.0f);
+    g_cfg.idleRpm          = ClampF(GetIniFloat("Gearbox", "IdleRpm", 1350.0f), 600.0f, 3000.0f);
+    g_cfg.redlineRpm       = ClampF(GetIniFloat("Gearbox", "RedlineRpm", 11500.0f), 5000.0f, 18000.0f);
+    g_cfg.limiterStartPct  = ClampF(GetIniFloat("Gearbox", "LimiterStartPct", 0.90f), 0.75f, 0.99f);
+    g_cfg.shiftCutSeconds  = ClampF(GetIniFloat("Gearbox", "ShiftCutSeconds", 0.085f), 0.0f, 0.35f);
+    g_cfg.engineBrakeForce = ClampF(GetIniFloat("Gearbox", "EngineBrakeForce", 0.20f), 0.0f, 0.6f);
 
     g_cfg.showHud          = GetIniInt("HUD", "ShowHud", 1) != 0;
     g_cfg.hudOffsetX       = GetIniInt("HUD", "OffsetX", 36);
     g_cfg.hudOffsetY       = GetIniInt("HUD", "OffsetY", 44);
-    g_cfg.hudScale         = std::clamp(GetIniFloat("HUD", "Scale", 1.0f), 0.6f, 2.0f);
-
+    g_cfg.hudScale         = ClampF(GetIniFloat("HUD", "Scale", 1.0f), 0.6f, 2.0f);
     LogMsg("Config loaded: Wheel=%d BikesOnly=%d Manual=%d Hud=%d",
-           g_cfg.useMouseWheel ? 1 : 0,
-           g_cfg.bikesOnly ? 1 : 0,
-           g_cfg.startManual ? 1 : 0,
-           g_cfg.showHud ? 1 : 0);
+           g_cfg.useMouseWheel ? 1 : 0, g_cfg.bikesOnly ? 1 : 0,
+           g_cfg.startManual ? 1 : 0, g_cfg.showHud ? 1 : 0);
 }
 
-// ============================================================================
-//  Gearbox State
-// ============================================================================
 struct GearboxState {
     bool active          = false;
     bool manualMode      = true;
@@ -263,12 +293,9 @@ struct GearboxState {
 };
 
 static GearboxState g_state;
-static volatile bool g_running = true;
 static HWND g_gameHwnd = nullptr;
 static HWND g_hudHwnd  = nullptr;
 static WNDPROC g_origWndProc = nullptr;
-static HANDLE g_workerThread = nullptr;
-static CRITICAL_SECTION g_lock;
 
 static float SmoothStepDesc(float x, float edge0, float edge1) {
     if (x <= edge0) return 1.0f;
@@ -284,7 +311,6 @@ static void RequestShift(int delta) {
     LeaveCriticalSection(&g_lock);
 }
 
-// Find largest visible window belonging to our own process (100% reliable)
 struct FindWndCtx {
     DWORD pid;
     HWND best;
@@ -300,14 +326,10 @@ static BOOL CALLBACK EnumOwnWindows(HWND hwnd, LPARAM lp) {
     if (!IsWindowVisible(hwnd)) return TRUE;
     RECT r{};
     if (!GetClientRect(hwnd, &r)) return TRUE;
-    LONG w = r.right - r.left;
-    LONG h = r.bottom - r.top;
-    if (w >= 320 && h >= 240) {
-        LONG area = w * h;
-        if (area > ctx->bestArea) {
-            ctx->bestArea = area;
-            ctx->best = hwnd;
-        }
+    LONG w = r.right - r.left, h = r.bottom - r.top;
+    if (w >= 320 && h >= 240 && (w * h) > ctx->bestArea) {
+        ctx->bestArea = w * h;
+        ctx->best = hwnd;
     }
     return TRUE;
 }
@@ -338,9 +360,6 @@ static bool IsKeyJustPressed(int vk, bool& prevState) {
     return just;
 }
 
-// ============================================================================
-//  Compact Glass HUD Overlay
-// ============================================================================
 static void RenderHudBitmap(HDC memDc, int W, int H) {
     BITMAPINFO bmi{};
     bmi.bmiHeader.biSize        = sizeof(BITMAPINFOHEADER);
@@ -354,17 +373,16 @@ static void RenderHudBitmap(HDC memDc, int W, int H) {
     HBITMAP dib = CreateDIBSection(memDc, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
     if (!dib) return;
     HGDIOBJ oldBmp = SelectObject(memDc, dib);
-
     auto px = reinterpret_cast<uint32_t*>(bits);
-    std::memset(px, 0, static_cast<size_t>(W) * H * 4);
+    memset(px, 0, static_cast<size_t>(W) * H * 4);
 
     auto fillRoundRect = [&](int x0, int y0, int x1, int y1, int r, uint8_t A, uint8_t R, uint8_t G, uint8_t B) {
-        int pr = (R * A) / 255;
-        int pg = (G * A) / 255;
-        int pb = (B * A) / 255;
+        int pr = (R * A) / 255, pg = (G * A) / 255, pb = (B * A) / 255;
         uint32_t color = (uint32_t(A) << 24) | (uint32_t(pr) << 16) | (uint32_t(pg) << 8) | uint32_t(pb);
-        for (int y = std::max(0, y0); y < std::min(H, y1); ++y) {
-            for (int x = std::max(0, x0); x < std::min(W, x1); ++x) {
+        int ys = (y0 < 0) ? 0 : y0, ye = (y1 > H) ? H : y1;
+        int xs = (x0 < 0) ? 0 : x0, xe = (x1 > W) ? W : x1;
+        for (int y = ys; y < ye; ++y) {
+            for (int x = xs; x < xe; ++x) {
                 int cx = (x < x0 + r) ? (x0 + r) : (x >= x1 - r ? x1 - r - 1 : x);
                 int cy = (y < y0 + r) ? (y0 + r) : (y >= y1 - r ? y1 - r - 1 : y);
                 int dx = x - cx, dy = y - cy;
@@ -380,25 +398,16 @@ static void RenderHudBitmap(HDC memDc, int W, int H) {
     fillRoundRect(0, 0, W, H, 14, 210, borderR, borderG, borderB);
     fillRoundRect(2, 2, W - 2, H - 2, 12, 220, 16, 18, 24);
 
-    int barX = 76;
-    int barY = H - 28;
-    int barW = W - barX - 16;
-    int barH = 12;
+    int barX = 76, barY = H - 28, barW = W - barX - 16, barH = 12;
     fillRoundRect(barX, barY, barX + barW, barY + barH, 4, 220, 38, 42, 54);
 
-    int filled = static_cast<int>(std::clamp(g_state.rpmNorm, 0.0f, 1.0f) * barW);
+    int filled = static_cast<int>(ClampF(g_state.rpmNorm, 0.0f, 1.0f) * barW);
     for (int i = 0; i < filled; ++i) {
-        float t = static_cast<float>(i) / static_cast<float>(std::max(1, barW));
+        float t = static_cast<float>(i) / static_cast<float>(barW > 1 ? barW : 1);
         uint8_t r, g, b;
-        if (t < 0.65f) {
-            r = static_cast<uint8_t>(45 + t * 180);
-            g = 225; b = 115;
-        } else if (t < 0.88f) {
-            float k = (t - 0.65f) / 0.23f;
-            r = 255; g = static_cast<uint8_t>(215 - k * 90); b = 45;
-        } else {
-            r = 255; g = 52; b = 52;
-        }
+        if (t < 0.65f) { r = static_cast<uint8_t>(45 + t * 180); g = 225; b = 115; }
+        else if (t < 0.88f) { float k = (t - 0.65f) / 0.23f; r = 255; g = static_cast<uint8_t>(215 - k * 90); b = 45; }
+        else { r = 255; g = 52; b = 52; }
         int pr = (r * 240) / 255, pg = (g * 240) / 255, pb = (b * 240) / 255;
         uint32_t col = (240u << 24) | (uint32_t(pr) << 16) | (uint32_t(pg) << 8) | uint32_t(pb);
         for (int y = barY + 1; y < barY + barH - 1; ++y) px[y * W + barX + i] = col;
@@ -417,7 +426,7 @@ static void RenderHudBitmap(HDC memDc, int W, int H) {
     HFONT fSmall = CreateFontW(18, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
     HFONT fMode  = CreateFontW(14, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
 
-    wchar_t gearStr[4]{};
+    wchar_t gearStr[4] = {0};
     if (g_state.gear == 0) wcscpy_s(gearStr, L"N");
     else swprintf_s(gearStr, L"%d", g_state.gear);
 
@@ -426,14 +435,14 @@ static void RenderHudBitmap(HDC memDc, int W, int H) {
     RECT rGear{ 10, 8, 70, H - 8 };
     DrawTextW(memDc, gearStr, -1, &rGear, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 
-    wchar_t spdStr[32]{};
+    wchar_t spdStr[32] = {0};
     swprintf_s(spdStr, L"%.0f KM/H", g_state.speedKmh);
     SelectObject(memDc, fSmall);
     SetTextColor(memDc, RGB(220, 228, 240));
     RECT rSpd{ 76, 12, W - 30, 34 };
     DrawTextW(memDc, spdStr, -1, &rSpd, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
-    wchar_t modeStr[32]{};
+    wchar_t modeStr[32] = {0};
     swprintf_s(modeStr, L"%s  %d RPM", g_state.manualMode ? L"MANUAL" : L"AUTO", static_cast<int>(g_state.rpm));
     SelectObject(memDc, fMode);
     SetTextColor(memDc, g_state.manualMode ? RGB(115, 210, 255) : RGB(150, 235, 165));
@@ -461,7 +470,6 @@ static void RenderHudBitmap(HDC memDc, int W, int H) {
         GetClientRect(g_gameHwnd, &gr);
         POINT br{ gr.right, gr.bottom };
         ClientToScreen(g_gameHwnd, &br);
-
         POINT dstPos{ br.x - W - g_cfg.hudOffsetX, br.y - H - g_cfg.hudOffsetY };
         POINT srcPos{ 0, 0 };
         SIZE wndSize{ W, H };
@@ -495,22 +503,18 @@ static void EnsureHudWindow(HINSTANCE hInst) {
     LogMsg("HUD window created: %p (%dx%d)", g_hudHwnd, W, H);
 }
 
-// ============================================================================
-//  Worker Thread
-// ============================================================================
 static DWORD WINAPI WorkerThread(LPVOID) {
-    LogMsg("WorkerThread started (PID=%lu)", GetCurrentProcessId());
+    LogMsg("WorkerThread started (PID=%lu, inGTA=%d)", GetCurrentProcessId(), SA::IsInGtaProcess() ? 1 : 0);
+    if (!SA::IsInGtaProcess()) {
+        LogMsg("Not inside gta_sa.exe -> standing by safely.");
+        return 0;
+    }
+
     LoadConfig();
     g_state.manualMode = g_cfg.startManual;
 
-    bool prevUpKey   = false;
-    bool prevDownKey = false;
-    bool prevModeKey = false;
-    bool prevHudKey  = false;
-
-    DWORD lastTick = GetTickCount();
-    DWORD lastDiagLog = GetTickCount();
-    DWORD lastWndSearch = 0;
+    bool prevUpKey = false, prevDownKey = false, prevModeKey = false, prevHudKey = false;
+    DWORD lastTick = GetTickCount(), lastDiagLog = GetTickCount(), lastWndSearch = 0;
 
     HDC screenDc = GetDC(nullptr);
     HDC memDc = CreateCompatibleDC(screenDc);
@@ -520,22 +524,20 @@ static DWORD WINAPI WorkerThread(LPVOID) {
 
     while (g_running) {
         Sleep(10);
-
         DWORD now = GetTickCount();
-        float dt = std::clamp((now - lastTick) / 1000.0f, 0.001f, 0.05f);
+        float dt = ClampF((now - lastTick) / 1000.0f, 0.001f, 0.05f);
         lastTick = now;
 
-        // Reliably locate game window by PID
         if ((!g_gameHwnd || !IsWindow(g_gameHwnd)) && (now - lastWndSearch > 1000)) {
             lastWndSearch = now;
             HWND found = FindGameWindow();
             if (found) {
                 g_gameHwnd = found;
-                char title[128]{};
+                char title[128] = {0};
                 GetWindowTextA(found, title, sizeof(title));
                 g_origWndProc = reinterpret_cast<WNDPROC>(
                     SetWindowLongPtrW(g_gameHwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(GameWndProc)));
-                LogMsg("Attached to game HWND=%p title=\"%s\" origWndProc=%p", g_gameHwnd, title, g_origWndProc);
+                LogMsg("Attached HWND=%p title=\"%s\"", g_gameHwnd, title);
                 EnsureHudWindow(GetModuleHandleW(nullptr));
             }
         }
@@ -574,7 +576,7 @@ static DWORD WINAPI WorkerThread(LPVOID) {
         if (IsKeyJustPressed(g_cfg.keyToggleMode, prevModeKey)) {
             g_state.manualMode = !g_state.manualMode;
             g_state.shiftFlash = 0.5f;
-            LogMsg("Mode switched -> %s", g_state.manualMode ? "MANUAL" : "AUTO");
+            LogMsg("Mode -> %s", g_state.manualMode ? "MANUAL" : "AUTO");
         }
 
         float speedKmh = SA::GetSpeedKmh(veh);
@@ -594,19 +596,20 @@ static DWORD WINAPI WorkerThread(LPVOID) {
 
         float clutchTarget = clutchHeld ? 1.0f : 0.0f;
         float clutchSpeed  = clutchHeld ? 14.0f : 8.5f;
-        g_state.clutch += (clutchTarget - g_state.clutch) * std::min(1.0f, dt * clutchSpeed);
+        float step = dt * clutchSpeed; if (step > 1.0f) step = 1.0f;
+        g_state.clutch += (clutchTarget - g_state.clutch) * step;
 
         if (g_state.manualMode) {
             if ((wheelUp || upPressed) && g_state.gear < 6) {
                 g_state.gear++;
                 g_state.shiftCut = g_cfg.shiftCutSeconds;
                 g_state.shiftFlash = 1.0f;
-                LogMsg("SHIFT UP -> gear %d (%.1f km/h, via %s)", g_state.gear, speedKmh, wheelUp ? "WHEEL" : "KEY");
+                LogMsg("SHIFT UP -> gear %d (%.1f km/h, %s)", g_state.gear, speedKmh, wheelUp ? "WHEEL" : "KEY");
             } else if ((wheelDown || downPressed) && g_state.gear > 0) {
                 g_state.gear--;
                 g_state.shiftCut = g_cfg.shiftCutSeconds * 0.6f;
                 g_state.shiftFlash = 0.85f;
-                LogMsg("SHIFT DOWN -> gear %d (%.1f km/h, via %s)", g_state.gear, speedKmh, wheelDown ? "WHEEL" : "KEY");
+                LogMsg("SHIFT DOWN -> gear %d (%.1f km/h, %s)", g_state.gear, speedKmh, wheelDown ? "WHEEL" : "KEY");
             }
         } else {
             if (g_state.gear == 0) g_state.gear = 1;
@@ -620,43 +623,38 @@ static DWORD WINAPI WorkerThread(LPVOID) {
             }
         }
 
-        SA::SetGear(veh, static_cast<uint8_t>(std::clamp(g_state.gear, 1, 6)));
+        SA::SetGear(veh, static_cast<uint8_t>(g_state.gear < 1 ? 1 : (g_state.gear > 6 ? 6 : g_state.gear)));
 
         float rawGas = SA::GetGas(veh);
         float rawBrake = SA::GetBrake(veh);
-
         float gearMaxKmh = (g_state.gear > 0) ? g_cfg.maxSpeedGear[g_state.gear] : g_cfg.maxSpeedGear[1];
         float wheelRpmNorm = (g_state.gear > 0) ? (speedKmh / gearMaxKmh) : 0.0f;
         float targetRpm = g_cfg.idleRpm + wheelRpmNorm * (g_cfg.redlineRpm - g_cfg.idleRpm);
-
         if (g_state.gear == 0 || g_state.clutch > 0.55f) {
             targetRpm = g_cfg.idleRpm + rawGas * (g_cfg.redlineRpm - g_cfg.idleRpm);
         }
+        targetRpm = ClampF(targetRpm, g_cfg.idleRpm * 0.9f, g_cfg.redlineRpm * 1.02f);
 
-        targetRpm = std::clamp(targetRpm, g_cfg.idleRpm * 0.9f, g_cfg.redlineRpm * 1.02f);
         float rpmRate = (g_state.gear == 0 || g_state.clutch > 0.5f) ? 9.5f : 11.0f;
-        g_state.rpm += (targetRpm - g_state.rpm) * std::min(1.0f, dt * rpmRate);
-        g_state.rpmNorm = std::clamp((g_state.rpm - g_cfg.idleRpm) / (g_cfg.redlineRpm - g_cfg.idleRpm), 0.0f, 1.0f);
+        float rs = dt * rpmRate; if (rs > 1.0f) rs = 1.0f;
+        g_state.rpm += (targetRpm - g_state.rpm) * rs;
+        g_state.rpmNorm = ClampF((g_state.rpm - g_cfg.idleRpm) / (g_cfg.redlineRpm - g_cfg.idleRpm), 0.0f, 1.0f);
 
-        if (g_state.shiftCut > 0.0f) g_state.shiftCut = std::max(0.0f, g_state.shiftCut - dt);
-        if (g_state.shiftFlash > 0.0f) g_state.shiftFlash = std::max(0.0f, g_state.shiftFlash - dt * 3.8f);
+        g_state.shiftCut   = (g_state.shiftCut > dt) ? (g_state.shiftCut - dt) : 0.0f;
+        g_state.shiftFlash = (g_state.shiftFlash > dt * 3.8f) ? (g_state.shiftFlash - dt * 3.8f) : 0.0f;
         g_state.shiftLight = (g_state.rpmNorm >= 0.87f);
 
-        // Smooth cubic soft rev-limiter (NEVER touches velocity or brakes!)
+        // Smooth cubic soft rev-limiter (zero jerky braking!)
         float gasFactor = 1.0f;
-        if (g_state.gear == 0) {
-            gasFactor = 0.0f;
-        } else {
-            gasFactor *= (1.0f - g_state.clutch * 0.95f);
-        }
+        if (g_state.gear == 0) gasFactor = 0.0f;
+        else gasFactor *= (1.0f - g_state.clutch * 0.95f);
         if (g_state.shiftCut > 0.0f) gasFactor *= 0.10f;
         if (g_state.gear > 0) {
             gasFactor *= SmoothStepDesc(wheelRpmNorm, g_cfg.limiterStartPct, 1.015f);
             if (g_state.gear >= 3 && speedKmh < 35.0f) {
-                gasFactor *= (0.42f + 0.58f * std::clamp(speedKmh / 35.0f, 0.0f, 1.0f));
+                gasFactor *= (0.42f + 0.58f * ClampF(speedKmh / 35.0f, 0.0f, 1.0f));
             }
         }
-
         if (rawGas > 0.01f && rawBrake < 0.05f) {
             SA::SetGas(veh, rawGas * gasFactor);
         }
@@ -691,24 +689,18 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID) {
     if (reason == DLL_PROCESS_ATTACH) {
         DisableThreadLibraryCalls(hModule);
         InitializeCriticalSection(&g_lock);
-        InitializeCriticalSection(&g_logLock);
-        g_logLockInit = true;
         InitPaths(hModule);
-        // Reset log file on each game launch
-        FILE* f = std::fopen(g_logPath.c_str(), "w");
-        if (f) std::fclose(f);
-        LogMsg("=== BikeShifter v1.1 loaded! ===");
+        const char hdr[] = "=== BikeShifter v1.2 loaded (Win7 safe) ===\r\n";
+        LogRaw(hdr, sizeof(hdr) - 1, true);
         g_running = true;
-        g_workerThread = CreateThread(nullptr, 0, WorkerThread, hModule, 0, nullptr);
+        g_workerThread = CreateThread(nullptr, 0, WorkerThread, nullptr, 0, nullptr);
     } else if (reason == DLL_PROCESS_DETACH) {
         g_running = false;
+        // Never WaitForSingleObject inside DllMain (avoids Windows 7 loader-lock crash!)
         if (g_workerThread) {
-            WaitForSingleObject(g_workerThread, 500);
             CloseHandle(g_workerThread);
             g_workerThread = nullptr;
         }
-        g_logLockInit = false;
-        DeleteCriticalSection(&g_logLock);
         DeleteCriticalSection(&g_lock);
     }
     return TRUE;

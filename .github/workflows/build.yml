@@ -7,13 +7,13 @@ on:
 
 jobs:
   build-asi:
-    runs-on: windows-latest
+    runs-on: windows-2022
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Setup MSVC x86 (32-bit for GTA SA 1.0 US)
+      - name: Setup MSVC x86 (32-bit for GTA SA 1.0 US / Win7+)
         uses: ilammy/msvc-dev-cmd@v1
         with:
           arch: x86
@@ -22,7 +22,7 @@ jobs:
         shell: cmd
         run: |
           if not exist build mkdir build
-          cl /nologo /LD /O2 /MT /std:c++17 /EHsc /DUNICODE /D_UNICODE /DWIN32 src\BikeShifter.cpp /Fo:build\ /Fe:build\BikeShifter.asi user32.lib gdi32.lib kernel32.lib
+          cl /nologo /LD /O2 /MT /std:c++17 /EHsc /DUNICODE /D_UNICODE /DWIN32 /D_WIN32_WINNT=0x0601 /DWINVER=0x0601 src\BikeShifter.cpp /Fo:build\ /Fe:build\BikeShifter.asi /link user32.lib gdi32.lib kernel32.lib /SUBSYSTEM:WINDOWS,6.01
 
       - name: Package release files
         shell: pwsh
