@@ -17,7 +17,7 @@
 #include <cstdarg>
 
 // ============================================================================
-//  BikeShifter v3.0 — GTA: San Andreas 1.0 US (13.7 MB)
+//  BikeShifter v3.1 — GTA: San Andreas 1.0 US (13.7 MB)
 //  ANTI-FREEZE RELEASE:
 //    - Zero disk I/O inside EndScene (DebugLog=0 by default)
 //    - Real RequireClutch=1: must hold Left Shift to shift gears!
@@ -168,7 +168,7 @@ struct Config {
 
     // Realistic 125-150cc pitbike/enduro ratios (km/h)
     float maxSpeedGear[7] = { 0.0f, 28.0f, 50.0f, 74.0f, 98.0f, 120.0f, 140.0f };
-    float accelScale       = 0.62f;   // Smooth, realistic acceleration (not a rocket!)
+    float accelScale       = 0.38f;   // Smooth, realistic acceleration (not a rocket!)
     float redlineRpm       = 11000.0f;
     float idleRpm          = 1350.0f;
     float limiterStartPct  = 0.87f;
@@ -197,7 +197,7 @@ static float GetIniFloat(const char* sec, const char* key, float def) {
 
 static void WriteDefaultIni() {
     const char* content =
-        "; BikeShifter v3.0 - GTA SA 1.0 US (13.7 MB)\r\n"
+        "; BikeShifter v3.1 - GTA SA 1.0 US (13.7 MB)\r\n"
         "[Controls]\r\n"
         "UseMouseButtons=1\r\n"
         "InvertMouseButtons=0\r\n"
@@ -219,7 +219,7 @@ static void WriteDefaultIni() {
         "Gear4MaxKmh=98.0\r\n"
         "Gear5MaxKmh=120.0\r\n"
         "Gear6MaxKmh=140.0\r\n"
-        "AccelScale=0.62\r\n"
+        "AccelScale=0.38\r\n"
         "IdleRpm=1350.0\r\n"
         "RedlineRpm=11000.0\r\n"
         "LimiterStartPct=0.87\r\n"
@@ -266,7 +266,7 @@ static void LoadConfig() {
     g_cfg.maxSpeedGear[4] = ClampF(GetIniFloat("Gearbox", "Gear4MaxKmh", 98.0f), 55.0f, 450.0f);
     g_cfg.maxSpeedGear[5] = ClampF(GetIniFloat("Gearbox", "Gear5MaxKmh", 120.0f), 70.0f, 500.0f);
     g_cfg.maxSpeedGear[6] = ClampF(GetIniFloat("Gearbox", "Gear6MaxKmh", 140.0f), 85.0f, 550.0f);
-    g_cfg.accelScale      = ClampF(GetIniFloat("Gearbox", "AccelScale", 0.62f), 0.25f, 1.50f);
+    g_cfg.accelScale      = ClampF(GetIniFloat("Gearbox", "AccelScale", 0.38f), 0.10f, 1.50f);
     g_cfg.idleRpm         = ClampF(GetIniFloat("Gearbox", "IdleRpm", 1350.0f), 600.0f, 3000.0f);
     g_cfg.redlineRpm      = ClampF(GetIniFloat("Gearbox", "RedlineRpm", 11000.0f), 5000.0f, 18000.0f);
     g_cfg.limiterStartPct = ClampF(GetIniFloat("Gearbox", "LimiterStartPct", 0.87f), 0.70f, 0.99f);
@@ -629,7 +629,8 @@ static void StepGearbox() {
         }
     }
 
-    SA::SetGear(veh, static_cast<uint8_t>(g_state.gear < 1 ? 1 : (g_state.gear > 6 ? 6 : g_state.gear)));
+    // CRITICAL: GTA SA m_aGears only supports 1..5! Writing 6 causes OOB freeze!
+    SA::SetGear(veh, static_cast<uint8_t>(g_state.gear < 1 ? 1 : (g_state.gear > 5 ? 5 : g_state.gear)));
 
     // ========================================================================
     //  TRUE DEAD-STILL NEUTRAL + REALISTIC PITBIKE ACCEL + SOFT LIMITER
@@ -656,8 +657,9 @@ static void StepGearbox() {
         float ratio = curRaw / gearMaxRaw;
 
         if (deltaRaw > 0.0f) {
-            // Scale raw acceleration down to realistic pitbike pull
-            float scaledDelta = deltaRaw * g_cfg.accelScale;
+            // Realistic per-gear torque curve: lively on 1st-2nd, progressive on 3rd-6th
+            static const float gearTorque[7] = { 0.0f, 0.90f, 0.80f, 0.68f, 0.56f, 0.45f, 0.36f };
+            float scaledDelta = deltaRaw * g_cfg.accelScale * gearTorque[g_state.gear];
             if (ratio >= 1.0f) {
                 curRaw = prevRaw;
                 SA::SetHorizSpeedRaw(veh, curRaw);
@@ -674,7 +676,7 @@ static void StepGearbox() {
 
         // Smooth clutch-dump launch pop (1st/2nd only)
         if (g_state.clutchKickTimer > 0.0f && curRaw < gearMaxRaw * 0.90f) {
-            curRaw += dt * (0.040f * g_state.rpmNorm);
+            curRaw += dt * (0.018f * g_state.rpmNorm);
             if (curRaw > gearMaxRaw) curRaw = gearMaxRaw;
             SA::SetHorizSpeedRaw(veh, curRaw);
         }
