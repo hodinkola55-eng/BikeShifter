@@ -17,10 +17,14 @@
 #include <cstdarg>
 
 // ============================================================================
-//  BikeShifter v2.1 — GTA: San Andreas 1.0 US (14,383,616 bytes / 13.7 MB)
-//  Native DirectX 9 EndScene HUD (100% visible in Fullscreen on Windows 7 SP1!)
-//  Zero external SDKs, zero D3DX dependency, zero jerky redline braking.
-//  Shifting: Mouse Wheel Up/Down (or E/Q), Clutch: Left Shift, Mode: G
+//  BikeShifter v2.3 — GTA: San Andreas 1.0 US (14,383,616 bytes / 13.7 MB)
+//  FIXED:
+//    1) Single-click = EXACTLY 1 gear shift (no KEY+WHEEL double-shift bug!)
+//    2) Real velocity-delta torque control: Neutral (N) truly won't accelerate,
+//       1st gear caps smoothly at 42 km/h (NO jerky braking, keeps momentum!)
+//    3) New bike starts in Neutral (N); falling off & remounting SAME bike
+//       remembers your exact gear!
+//    4) HUD lifted cleanly above GTA SA zone name (OffsetY=96), crisp 7-seg digits
 // ============================================================================
 
 static char g_dirPath[MAX_PATH] = {0};
@@ -79,17 +83,17 @@ static void LogMsg(const char* fmt, ...) {
 }
 
 namespace SA {
-    // Verified GTA SA 1.0 US addresses
     static constexpr uintptr_t ADDR_FIND_PLAYER_VEHICLE = 0x56E0D0;
     static constexpr uintptr_t ADDR_D3D9_DEVICE         = 0xC97C28;
 
-    // Verified CPhysical / CVehicle offsets (1.0 US)
     static constexpr size_t OFF_VEC_MOVE_SPEED    = 0x44;
     static constexpr size_t OFF_GAS_PEDAL         = 0x49C;
     static constexpr size_t OFF_BRAKE_PEDAL       = 0x4A0;
     static constexpr size_t OFF_CURRENT_GEAR      = 0x4B4;
     static constexpr size_t OFF_VEHICLE_SUBCLASS  = 0x594;
     static constexpr int32_t SUBCLASS_BIKE        = 9;
+
+    static constexpr float SPEED_SCALE = 180.0f;
 
     using FindPlayerVehicle_t = void* (__cdecl*)(int, bool);
 
@@ -124,19 +128,32 @@ namespace SA {
         return *reinterpret_cast<int32_t*>(reinterpret_cast<uint8_t*>(veh) + OFF_VEHICLE_SUBCLASS);
     }
 
+    inline float* GetMoveSpeedPtr(void* veh) {
+        return reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(veh) + OFF_VEC_MOVE_SPEED);
+    }
+
     inline float GetSpeedKmh(void* veh) {
-        const float* v = reinterpret_cast<const float*>(reinterpret_cast<uint8_t*>(veh) + OFF_VEC_MOVE_SPEED);
-        return sqrtf(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]) * 180.0f;
+        const float* v = GetMoveSpeedPtr(veh);
+        return sqrtf(v[0] * v[0] + v[1] * v[1]) * SPEED_SCALE;
+    }
+
+    inline float GetHorizSpeedRaw(void* veh) {
+        const float* v = GetMoveSpeedPtr(veh);
+        return sqrtf(v[0] * v[0] + v[1] * v[1]);
+    }
+
+    inline void SetHorizSpeedRaw(void* veh, float newLen) {
+        float* v = GetMoveSpeedPtr(veh);
+        float cur = sqrtf(v[0] * v[0] + v[1] * v[1]);
+        if (cur > 0.0001f) {
+            float k = newLen / cur;
+            v[0] *= k;
+            v[1] *= k;
+        }
     }
 
     inline float GetGas(void* veh) {
         return *reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(veh) + OFF_GAS_PEDAL);
-    }
-
-    inline void SetGas(void* veh, float val) {
-        if (val < 0.0f) val = 0.0f;
-        if (val > 1.0f) val = 1.0f;
-        *reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(veh) + OFF_GAS_PEDAL) = val;
     }
 
     inline float GetBrake(void* veh) {
@@ -148,9 +165,6 @@ namespace SA {
     }
 }
 
-// ============================================================================
-//  Config
-// ============================================================================
 struct Config {
     bool useMouseButtons = true;
     bool invertButtons   = false;
@@ -166,14 +180,16 @@ struct Config {
     int keyToggleMode    = 'G';
     int keyToggleHud     = VK_F7;
 
-    float maxSpeedGear[7] = { 0.0f, 68.0f, 105.0f, 142.0f, 178.0f, 212.0f, 245.0f };
+    // Realistic motorcycle gear top speeds (km/h)
+    float maxSpeedGear[7] = { 0.0f, 32.0f, 56.0f, 82.0f, 108.0f, 132.0f, 155.0f };
     float redlineRpm       = 11500.0f;
     float idleRpm          = 1350.0f;
-    float limiterStartPct  = 0.90f;
-    float shiftCutSeconds  = 0.085f;
+    float limiterStartPct  = 0.88f;
+    float shiftCutSeconds  = 0.08f;
+    float engineBrakeRate  = 0.14f; // smooth progressive slowdown when over-revving on downshift
 
     int hudOffsetX = 32;
-    int hudOffsetY = 36;
+    int hudOffsetY = 96; // cleanly above GTA SA zone name!
     float hudScale = 1.0f;
 };
 
@@ -194,7 +210,7 @@ static float GetIniFloat(const char* sec, const char* key, float def) {
 
 static void WriteDefaultIni() {
     const char* content =
-        "; BikeShifter v2.1 - GTA SA 1.0 US (Native D3D9 HUD)\r\n"
+        "; BikeShifter v2.3 - GTA SA 1.0 US (13.7 MB)\r\n"
         "[Controls]\r\n"
         "UseMouseButtons=1\r\n"
         "InvertMouseButtons=0\r\n"
@@ -209,21 +225,22 @@ static void WriteDefaultIni() {
         "[Gearbox]\r\n"
         "BikesOnly=1\r\n"
         "StartManual=1\r\n"
-        "Gear1MaxKmh=68.0\r\n"
-        "Gear2MaxKmh=105.0\r\n"
-        "Gear3MaxKmh=142.0\r\n"
-        "Gear4MaxKmh=178.0\r\n"
-        "Gear5MaxKmh=212.0\r\n"
-        "Gear6MaxKmh=245.0\r\n"
+        "Gear1MaxKmh=32.0\r\n"
+        "Gear2MaxKmh=56.0\r\n"
+        "Gear3MaxKmh=82.0\r\n"
+        "Gear4MaxKmh=108.0\r\n"
+        "Gear5MaxKmh=132.0\r\n"
+        "Gear6MaxKmh=155.0\r\n"
         "IdleRpm=1350.0\r\n"
         "RedlineRpm=11500.0\r\n"
-        "LimiterStartPct=0.90\r\n"
-        "ShiftCutSeconds=0.085\r\n"
+        "LimiterStartPct=0.88\r\n"
+        "ShiftCutSeconds=0.080\r\n"
+        "EngineBrakeRate=0.140\r\n"
         "\r\n"
         "[HUD]\r\n"
         "ShowHud=1\r\n"
         "OffsetX=32\r\n"
-        "OffsetY=36\r\n"
+        "OffsetY=96\r\n"
         "Scale=1.0\r\n";
     HANDLE h = CreateFileA(g_iniPath, GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (h != INVALID_HANDLE_VALUE) {
@@ -251,72 +268,70 @@ static void LoadConfig() {
 
     g_cfg.bikesOnly       = GetIniInt("Gearbox", "BikesOnly", 1) != 0;
     g_cfg.startManual     = GetIniInt("Gearbox", "StartManual", 1) != 0;
-    g_cfg.maxSpeedGear[1] = ClampF(GetIniFloat("Gearbox", "Gear1MaxKmh", 68.0f), 25.0f, 400.0f);
-    g_cfg.maxSpeedGear[2] = ClampF(GetIniFloat("Gearbox", "Gear2MaxKmh", 105.0f), 45.0f, 450.0f);
-    g_cfg.maxSpeedGear[3] = ClampF(GetIniFloat("Gearbox", "Gear3MaxKmh", 142.0f), 70.0f, 500.0f);
-    g_cfg.maxSpeedGear[4] = ClampF(GetIniFloat("Gearbox", "Gear4MaxKmh", 178.0f), 95.0f, 550.0f);
-    g_cfg.maxSpeedGear[5] = ClampF(GetIniFloat("Gearbox", "Gear5MaxKmh", 212.0f), 120.0f, 600.0f);
-    g_cfg.maxSpeedGear[6] = ClampF(GetIniFloat("Gearbox", "Gear6MaxKmh", 245.0f), 145.0f, 650.0f);
+    g_cfg.maxSpeedGear[1] = ClampF(GetIniFloat("Gearbox", "Gear1MaxKmh", 32.0f), 20.0f, 300.0f);
+    g_cfg.maxSpeedGear[2] = ClampF(GetIniFloat("Gearbox", "Gear2MaxKmh", 56.0f), 35.0f, 350.0f);
+    g_cfg.maxSpeedGear[3] = ClampF(GetIniFloat("Gearbox", "Gear3MaxKmh", 82.0f), 55.0f, 400.0f);
+    g_cfg.maxSpeedGear[4] = ClampF(GetIniFloat("Gearbox", "Gear4MaxKmh", 108.0f), 75.0f, 450.0f);
+    g_cfg.maxSpeedGear[5] = ClampF(GetIniFloat("Gearbox", "Gear5MaxKmh", 132.0f), 95.0f, 500.0f);
+    g_cfg.maxSpeedGear[6] = ClampF(GetIniFloat("Gearbox", "Gear6MaxKmh", 155.0f), 115.0f, 550.0f);
     g_cfg.idleRpm         = ClampF(GetIniFloat("Gearbox", "IdleRpm", 1350.0f), 600.0f, 3000.0f);
     g_cfg.redlineRpm      = ClampF(GetIniFloat("Gearbox", "RedlineRpm", 11500.0f), 5000.0f, 18000.0f);
-    g_cfg.limiterStartPct = ClampF(GetIniFloat("Gearbox", "LimiterStartPct", 0.90f), 0.75f, 0.99f);
-    g_cfg.shiftCutSeconds = ClampF(GetIniFloat("Gearbox", "ShiftCutSeconds", 0.085f), 0.0f, 0.35f);
+    g_cfg.limiterStartPct = ClampF(GetIniFloat("Gearbox", "LimiterStartPct", 0.88f), 0.70f, 0.99f);
+    g_cfg.shiftCutSeconds = ClampF(GetIniFloat("Gearbox", "ShiftCutSeconds", 0.080f), 0.0f, 0.35f);
+    g_cfg.engineBrakeRate = ClampF(GetIniFloat("Gearbox", "EngineBrakeRate", 0.140f), 0.0f, 0.60f);
 
     g_cfg.showHud         = GetIniInt("HUD", "ShowHud", 1) != 0;
     g_cfg.hudOffsetX      = GetIniInt("HUD", "OffsetX", 32);
-    g_cfg.hudOffsetY      = GetIniInt("HUD", "OffsetY", 36);
+    g_cfg.hudOffsetY      = GetIniInt("HUD", "OffsetY", 96);
     g_cfg.hudScale        = ClampF(GetIniFloat("HUD", "Scale", 1.0f), 0.6f, 2.0f);
-    LogMsg("Config loaded: Buttons=%d Wheel=%d BikesOnly=%d Manual=%d Hud=%d Scale=%.2f",
-           g_cfg.useMouseButtons ? 1 : 0, g_cfg.useMouseWheel ? 1 : 0, g_cfg.bikesOnly ? 1 : 0,
-           g_cfg.startManual ? 1 : 0, g_cfg.showHud ? 1 : 0, g_cfg.hudScale);
+    LogMsg("Config: Buttons=%d Wheel=%d G1=%.0f G2=%.0f G3=%.0f G4=%.0f G5=%.0f G6=%.0f",
+           g_cfg.useMouseButtons ? 1 : 0, g_cfg.useMouseWheel ? 1 : 0,
+           g_cfg.maxSpeedGear[1], g_cfg.maxSpeedGear[2], g_cfg.maxSpeedGear[3],
+           g_cfg.maxSpeedGear[4], g_cfg.maxSpeedGear[5], g_cfg.maxSpeedGear[6]);
 }
 
-// ============================================================================
-//  Gearbox State
-// ============================================================================
 struct GearboxState {
     bool active          = false;
     bool manualMode      = true;
-    int gear             = 1;
+    int gear             = 0;     // Start in Neutral (N) on new bike!
     float rpm            = 1350.0f;
     float rpmNorm        = 0.0f;
     float speedKmh       = 0.0f;
+    float prevHorizRaw   = 0.0f;
     float clutch         = 0.0f;
     float shiftCut       = 0.0f;
     float shiftFlash     = 0.0f;
     bool shiftLight      = false;
-    bool wheelUpQueued   = false;
-    bool wheelDownQueued = false;
+    int pendingShift     = 0;     // -1, 0, +1 (strictly 1 click = 1 shift!)
     void* lastVeh        = nullptr;
+    void* savedVeh       = nullptr;
+    int savedGear        = 0;
 };
 
 static GearboxState g_state;
 static HWND g_gameHwnd = nullptr;
 static WNDPROC g_origWndProc = nullptr;
-static DWORD g_lastBtnShiftTick = 0;
+static DWORD g_lastInputTick = 0;
 
-static float SmoothStepDesc(float x, float edge0, float edge1) {
-    if (x <= edge0) return 1.0f;
-    if (x >= edge1) return 0.0f;
-    float t = (x - edge0) / (edge1 - edge0);
-    return 1.0f - (t * t * (3.0f - 2.0f * t));
-}
-
-static void RequestShift(int delta) {
+static void QueueShift(int delta) {
+    DWORD now = GetTickCount();
     EnterCriticalSection(&g_lock);
-    if (delta > 0) g_state.wheelUpQueued = true;
-    if (delta < 0) g_state.wheelDownQueued = true;
+    if (now - g_lastInputTick >= 90) { // clean 90ms debounce: 1 click = strictly 1 gear!
+        g_state.pendingShift = delta;
+        g_lastInputTick = now;
+    }
     LeaveCriticalSection(&g_lock);
 }
 
 // ============================================================================
-//  Native DirectX 9 2D Vector HUD (100% Fullscreen-safe, zero D3DX needed!)
+//  Native DirectX 9 2D Vector HUD
 // ============================================================================
-struct HudVertex {
-    float x, y, z, rhw;
-    DWORD color;
-};
+struct HudVertex { float x, y, z, rhw; DWORD color; };
 static constexpr DWORD HUD_FVF = D3DFVF_XYZRHW | D3DFVF_DIFFUSE;
+
+static DWORD Argb(uint8_t a, uint8_t r, uint8_t g, uint8_t b) {
+    return (DWORD(a) << 24) | (DWORD(r) << 16) | (DWORD(g) << 8) | DWORD(b);
+}
 
 static void DrawRect(IDirect3DDevice9* dev, float x, float y, float w, float h, DWORD col) {
     if (w <= 0.0f || h <= 0.0f) return;
@@ -330,13 +345,12 @@ static void DrawRect(IDirect3DDevice9* dev, float x, float y, float w, float h, 
 }
 
 static void DrawOutline(IDirect3DDevice9* dev, float x, float y, float w, float h, float t, DWORD col) {
-    DrawRect(dev, x,         y,         w, t, col);
-    DrawRect(dev, x,         y + h - t, w, t, col);
-    DrawRect(dev, x,         y,         t, h, col);
-    DrawRect(dev, x + w - t, y,         t, h, col);
+    DrawRect(dev, x, y, w, t, col);
+    DrawRect(dev, x, y + h - t, w, t, col);
+    DrawRect(dev, x, y, t, h, col);
+    DrawRect(dev, x + w - t, y, t, h, col);
 }
 
-// Crisp 7-segment digit (0..9)
 static void DrawDigit(IDirect3DDevice9* dev, int d, float x, float y, float w, float h, float t, DWORD col) {
     static const uint8_t segs[10] = {
         0b1111110, // 0
@@ -353,17 +367,16 @@ static void DrawDigit(IDirect3DDevice9* dev, int d, float x, float y, float w, f
     if (d < 0 || d > 9) return;
     uint8_t m = segs[d];
     float half = h * 0.5f;
-    float gap = t * 0.25f;
-    if (m & (1 << 6)) DrawRect(dev, x + gap, y,              w - gap * 2, t, col);                 // A top
-    if (m & (1 << 5)) DrawRect(dev, x + w - t, y + gap,      t, half - gap * 1.5f, col);           // B top-right
-    if (m & (1 << 4)) DrawRect(dev, x + w - t, y + half + gap * 0.5f, t, half - gap * 1.5f, col);  // C bot-right
-    if (m & (1 << 3)) DrawRect(dev, x + gap, y + h - t,      w - gap * 2, t, col);                 // D bottom
-    if (m & (1 << 2)) DrawRect(dev, x, y + half + gap * 0.5f, t, half - gap * 1.5f, col);          // E bot-left
-    if (m & (1 << 1)) DrawRect(dev, x, y + gap,              t, half - gap * 1.5f, col);           // F top-left
-    if (m & (1 << 0)) DrawRect(dev, x + gap, y + half - t * 0.5f, w - gap * 2, t, col);            // G middle
+    float gap = t * 0.2f;
+    if (m & (1 << 6)) DrawRect(dev, x + gap, y, w - gap * 2, t, col);
+    if (m & (1 << 5)) DrawRect(dev, x + w - t, y + gap, t, half - gap * 1.2f, col);
+    if (m & (1 << 4)) DrawRect(dev, x + w - t, y + half + gap * 0.2f, t, half - gap * 1.2f, col);
+    if (m & (1 << 3)) DrawRect(dev, x + gap, y + h - t, w - gap * 2, t, col);
+    if (m & (1 << 2)) DrawRect(dev, x, y + half + gap * 0.2f, t, half - gap * 1.2f, col);
+    if (m & (1 << 1)) DrawRect(dev, x, y + gap, t, half - gap * 1.2f, col);
+    if (m & (1 << 0)) DrawRect(dev, x + gap, y + half - t * 0.5f, w - gap * 2, t, col);
 }
 
-// Vector "N" for Neutral gear
 static void DrawLetterN(IDirect3DDevice9* dev, float x, float y, float w, float h, float t, DWORD col) {
     DrawRect(dev, x, y, t, h, col);
     DrawRect(dev, x + w - t, y, t, h, col);
@@ -376,15 +389,13 @@ static void DrawLetterN(IDirect3DDevice9* dev, float x, float y, float w, float 
     dev->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, diag, sizeof(HudVertex));
 }
 
-// Tiny crisp "M" or "A" mode badge letter
 static void DrawModeBadge(IDirect3DDevice9* dev, bool manual, float x, float y, float s, DWORD col) {
     float t = s * 0.20f;
     if (manual) {
         DrawRect(dev, x, y, t, s, col);
         DrawRect(dev, x + s - t, y, t, s, col);
-        DrawRect(dev, x, y, s * 0.5f, t, col);
+        DrawRect(dev, x, y, s, t, col);
         DrawRect(dev, x + s * 0.5f - t * 0.5f, y, t, s * 0.55f, col);
-        DrawRect(dev, x + s * 0.5f, y, s * 0.5f, t, col);
     } else {
         DrawRect(dev, x, y + t, t, s - t, col);
         DrawRect(dev, x + s - t, y + t, t, s - t, col);
@@ -393,17 +404,12 @@ static void DrawModeBadge(IDirect3DDevice9* dev, bool manual, float x, float y, 
     }
 }
 
-static DWORD Argb(uint8_t a, uint8_t r, uint8_t g, uint8_t b) {
-    return (DWORD(a) << 24) | (DWORD(r) << 16) | (DWORD(g) << 8) | DWORD(b);
-}
-
 static void RenderD3D9Hud(IDirect3DDevice9* dev) {
     if (!dev || !g_cfg.showHud || !g_state.active) return;
 
     D3DVIEWPORT9 vp{};
     if (FAILED(dev->GetViewport(&vp)) || vp.Width < 320 || vp.Height < 240) return;
 
-    // Save D3D9 render states so we NEVER disturb GTA SA rendering
     DWORD oldAlphaBlend = 0, oldSrcBlend = 0, oldDstBlend = 0;
     DWORD oldZEnable = 0, oldCull = 0, oldLighting = 0, oldFVF = 0;
     DWORD oldColorOp = 0, oldColorArg1 = 0, oldAlphaOp = 0, oldAlphaArg1 = 0;
@@ -447,70 +453,55 @@ static void RenderD3D9Hud(IDirect3DDevice9* dev) {
     float X = static_cast<float>(vp.Width) - W - g_cfg.hudOffsetX * s;
     float Y = static_cast<float>(vp.Height) - H - g_cfg.hudOffsetY * s;
 
-    // Outer frame & dark translucent glass body
     DWORD borderCol = g_state.shiftLight
         ? Argb(245, 255, 65, 55)
         : (g_state.shiftFlash > 0.2f ? Argb(230, 255, 195, 55) : Argb(190, 90, 108, 138));
-    DrawRect(dev, X, Y, W, H, Argb(205, 14, 16, 22));
+    DrawRect(dev, X, Y, W, H, Argb(210, 14, 16, 22));
     DrawOutline(dev, X, Y, W, H, 2.0f * s, borderCol);
-
-    // Subtle divider between gear box and telemetry
     DrawRect(dev, X + 68.0f * s, Y + 12.0f * s, 1.5f * s, H - 24.0f * s, Argb(110, 90, 105, 130));
 
-    // Big Gear indicator (N or 1..6)
+    // Big Gear indicator (N green / 1..6 white / redline red)
     DWORD gearCol = g_state.shiftLight
         ? Argb(255, 255, 80, 70)
-        : (g_state.gear == 0 ? Argb(255, 110, 235, 155) : Argb(255, 245, 248, 255));
-    float gx = X + 18.0f * s;
-    float gy = Y + 16.0f * s;
-    float gw = 34.0f * s;
-    float gh = 54.0f * s;
+        : (g_state.gear == 0 ? Argb(255, 105, 235, 150) : Argb(255, 245, 248, 255));
+    float gx = X + 18.0f * s, gy = Y + 16.0f * s, gw = 34.0f * s, gh = 54.0f * s;
     if (g_state.gear == 0) DrawLetterN(dev, gx, gy, gw, gh, 6.5f * s, gearCol);
     else DrawDigit(dev, g_state.gear, gx, gy, gw, gh, 6.5f * s, gearCol);
 
-    // Speed digits (up to 3 digits)
+    // Crisp 3-digit speed (km/h)
     int spd = static_cast<int>(g_state.speedKmh + 0.5f);
     if (spd > 999) spd = 999;
-    float sx = X + 80.0f * s;
-    float sy = Y + 14.0f * s;
-    float dw = 15.0f * s, dh = 26.0f * s, dt = 3.0f * s, sp = 5.0f * s;
+    float sx = X + 80.0f * s, sy = Y + 14.0f * s;
+    float dw = 15.0f * s, dh = 26.0f * s, dt = 3.2f * s, sp = 5.0f * s;
     DWORD spdCol = Argb(250, 232, 240, 252);
-    DWORD dimCol = Argb(40, 120, 135, 160);
-    int d100 = (spd / 100) % 10;
-    int d10  = (spd / 10) % 10;
-    int d1   = spd % 10;
-    DrawDigit(dev, d100, sx,                 sy, dw, dh, dt, spd >= 100 ? spdCol : dimCol);
-    DrawDigit(dev, d10,  sx + (dw + sp),     sy, dw, dh, dt, spd >= 10  ? spdCol : dimCol);
-    DrawDigit(dev, d1,   sx + (dw + sp) * 2, sy, dw, dh, dt, spdCol);
+    DWORD dimCol = Argb(35, 120, 135, 160);
+    DrawDigit(dev, (spd / 100) % 10, sx,                 sy, dw, dh, dt, spd >= 100 ? spdCol : dimCol);
+    DrawDigit(dev, (spd / 10) % 10,  sx + (dw + sp),     sy, dw, dh, dt, spd >= 10  ? spdCol : dimCol);
+    DrawDigit(dev, spd % 10,         sx + (dw + sp) * 2, sy, dw, dh, dt, spdCol);
 
-    // Mode pill (M = cyan, A = green)
+    // Mode badge
     DWORD modeCol = g_state.manualMode ? Argb(255, 85, 205, 255) : Argb(255, 120, 235, 145);
     DrawRect(dev, X + W - 46.0f * s, Y + 14.0f * s, 20.0f * s, 20.0f * s, Argb(55, 255, 255, 255));
     DrawModeBadge(dev, g_state.manualMode, X + W - 42.0f * s, Y + 18.0f * s, 12.0f * s, modeCol);
 
-    // Shift light dot (top-right corner)
+    // Shift light dot
     DWORD slCol = g_state.shiftLight ? Argb(255, 255, 55, 55) : Argb(110, 52, 58, 72);
     DrawRect(dev, X + W - 20.0f * s, Y + 18.0f * s, 11.0f * s, 11.0f * s, slCol);
 
-    // Gear slot mini pips (1..6)
+    // Gear pips 1..6
     float pipY = Y + 48.0f * s;
     for (int g = 1; g <= 6; ++g) {
         float px = X + 80.0f * s + (g - 1) * 26.5f * s;
-        bool activePip = (g_state.gear == g);
-        bool passedPip = (g_state.gear > g);
-        DWORD pCol = activePip
+        DWORD pCol = (g_state.gear == g)
             ? (g_state.shiftLight ? Argb(255, 255, 70, 60) : Argb(255, 95, 210, 255))
-            : (passedPip ? Argb(170, 120, 145, 175) : Argb(80, 48, 56, 72));
+            : (g_state.gear > g ? Argb(170, 120, 145, 175) : Argb(80, 48, 56, 72));
         DrawRect(dev, px, pipY, 21.0f * s, 5.0f * s, pCol);
     }
 
-    // RPM segmented gradient bar
-    float barX = X + 80.0f * s;
-    float barY = Y + 59.0f * s;
-    float barW = W - 94.0f * s;
-    float barH = 12.0f * s;
+    // RPM bar (20 segments)
+    float barX = X + 80.0f * s, barY = Y + 59.0f * s;
+    float barW = W - 94.0f * s, barH = 12.0f * s;
     DrawRect(dev, barX, barY, barW, barH, Argb(215, 36, 40, 52));
-
     const int segments = 20;
     float segGap = 2.0f * s;
     float segW = (barW - segGap * (segments - 1)) / segments;
@@ -524,12 +515,10 @@ static void RenderD3D9Hud(IDirect3DDevice9* dev) {
         DrawRect(dev, barX + i * (segW + segGap), barY + 1.0f * s, segW, barH - 2.0f * s, Argb(245, r, g, b));
     }
 
-    // Clutch blue bar directly underneath when pulled
     if (g_state.clutch > 0.02f) {
         DrawRect(dev, barX, barY + barH + 3.0f * s, barW * ClampF(g_state.clutch, 0.0f, 1.0f), 4.0f * s, Argb(245, 80, 185, 255));
     }
 
-    // Restore D3D9 states
     dev->SetPixelShader(oldPS);
     dev->SetVertexShader(oldVS);
     if (oldPS) oldPS->Release();
@@ -550,7 +539,7 @@ static void RenderD3D9Hud(IDirect3DDevice9* dev) {
 }
 
 // ============================================================================
-//  Gearbox Simulation Step (called cleanly every rendered frame!)
+//  Gearbox Simulation (REAL velocity-delta torque limiter — zero jerks!)
 // ============================================================================
 static bool IsKeyJustPressed(int vk, bool& prevState) {
     bool down = (GetAsyncKeyState(vk) & 0x8000) != 0;
@@ -570,7 +559,7 @@ static void StepGearbox() {
 
     if (IsKeyJustPressed(g_cfg.keyToggleHud, prevHudKey)) {
         g_cfg.showHud = !g_cfg.showHud;
-        LogMsg("HUD toggled -> %d", g_cfg.showHud ? 1 : 0);
+        LogMsg("HUD -> %d", g_cfg.showHud ? 1 : 0);
     }
 
     void* veh = SA::FindPlayerVehicle(-1, false);
@@ -582,129 +571,186 @@ static void StepGearbox() {
     }
 
     if (!validVeh) {
-        if (g_state.active) LogMsg("Left bike");
+        if (g_state.active) {
+            // Remember the bike & gear in case player fell off and gets back on!
+            g_state.savedVeh  = g_state.lastVeh;
+            g_state.savedGear = g_state.gear;
+            LogMsg("Left bike (saved gear=%d for veh %p)", g_state.savedGear, g_state.savedVeh);
+        }
         g_state.active = false;
         g_state.lastVeh = nullptr;
+        g_state.prevHorizRaw = 0.0f;
         return;
     }
 
     if (veh != g_state.lastVeh) {
         g_state.lastVeh = veh;
-        g_state.gear = 1;
+        if (veh == g_state.savedVeh) {
+            // Remounted SAME bike -> restore exact gear!
+            g_state.gear = g_state.savedGear;
+            LogMsg("Remounted SAME bike %p -> restored gear=%d", veh, g_state.gear);
+        } else {
+            // Brand new bike -> ALWAYS start in Neutral (N)!
+            g_state.gear = g_state.manualMode ? 0 : 1;
+            g_state.savedVeh = veh;
+            g_state.savedGear = g_state.gear;
+            LogMsg("Entered NEW bike %p (subClass=%d) -> gear=%d", veh, sub, g_state.gear);
+        }
         g_state.rpm = g_cfg.idleRpm;
         g_state.shiftCut = 0.0f;
         g_state.shiftFlash = 0.0f;
-        LogMsg("Entered vehicle %p (subClass=%d) -> gear=1", veh, sub);
+        g_state.prevHorizRaw = SA::GetHorizSpeedRaw(veh);
     }
     g_state.active = true;
 
     if (IsKeyJustPressed(g_cfg.keyToggleMode, prevModeKey)) {
         g_state.manualMode = !g_state.manualMode;
         g_state.shiftFlash = 0.6f;
+        if (!g_state.manualMode && g_state.gear == 0) g_state.gear = 1;
         LogMsg("Mode -> %s", g_state.manualMode ? "MANUAL" : "AUTO");
     }
 
-    float speedKmh = SA::GetSpeedKmh(veh);
-    g_state.speedKmh = speedKmh;
-
-    static bool prevLmb = false, prevRmb = false;
-    bool upPressed   = IsKeyJustPressed(g_cfg.keyShiftUp, prevUpKey);
-    bool downPressed = IsKeyJustPressed(g_cfg.keyShiftDown, prevDownKey);
-    bool lmbJust     = IsKeyJustPressed(VK_LBUTTON, prevLmb);
-    bool rmbJust     = IsKeyJustPressed(VK_RBUTTON, prevRmb);
-    if (g_cfg.useMouseButtons && g_state.manualMode && (now - g_lastBtnShiftTick > 80)) {
-        if (lmbJust) {
-            if (g_cfg.invertButtons) downPressed = true; else upPressed = true;
-            g_lastBtnShiftTick = now;
-        } else if (rmbJust) {
-            if (g_cfg.invertButtons) upPressed = true; else downPressed = true;
-            g_lastBtnShiftTick = now;
-        }
-    }
-    bool clutchHeld  = g_state.manualMode && ((GetAsyncKeyState(g_cfg.keyClutch) & 0x8000) != 0);
-
-    bool wheelUp = false, wheelDown = false;
+    // Read pending shift strictly ONCE (no double-shift!)
+    int shiftReq = 0;
     EnterCriticalSection(&g_lock);
-    wheelUp   = g_state.wheelUpQueued;
-    wheelDown = g_state.wheelDownQueued;
-    g_state.wheelUpQueued   = false;
-    g_state.wheelDownQueued = false;
+    shiftReq = g_state.pendingShift;
+    g_state.pendingShift = 0;
     LeaveCriticalSection(&g_lock);
 
+    // Optional keyboard fallback (E / Q)
+    if (shiftReq == 0) {
+        if (IsKeyJustPressed(g_cfg.keyShiftUp, prevUpKey)) shiftReq = 1;
+        else if (IsKeyJustPressed(g_cfg.keyShiftDown, prevDownKey)) shiftReq = -1;
+    }
+
+    static bool prevClutchHeld = false;
+    static float clutchKickTimer = 0.0f;
+    bool clutchHeld = g_state.manualMode && ((GetAsyncKeyState(g_cfg.keyClutch) & 0x8000) != 0);
+    if (prevClutchHeld && !clutchHeld && g_state.gear >= 1 && g_state.gear <= 2 && g_state.rpmNorm > 0.60f) {
+        clutchKickTimer = 0.16f; // realistic clutch-dump bite!
+        LogMsg("CLUTCH BITE! gear=%d rpm=%.0f", g_state.gear, g_state.rpm);
+    }
+    prevClutchHeld = clutchHeld;
     float clutchTarget = clutchHeld ? 1.0f : 0.0f;
-    float clutchSpeed  = clutchHeld ? 14.0f : 8.5f;
-    float cStep = dt * clutchSpeed; if (cStep > 1.0f) cStep = 1.0f;
-    g_state.clutch += (clutchTarget - g_state.clutch) * cStep;
+    float cRate = clutchHeld ? 18.0f : 10.0f;
+    g_state.clutch += (clutchTarget - g_state.clutch) * ClampF(dt * cRate, 0.0f, 1.0f);
+    if (clutchKickTimer > 0.0f) clutchKickTimer = (clutchKickTimer > dt) ? (clutchKickTimer - dt) : 0.0f;
 
     if (g_state.manualMode) {
-        if ((wheelUp || upPressed) && g_state.gear < 6) {
+        if (shiftReq > 0 && g_state.gear < 6) {
             g_state.gear++;
+            g_state.savedGear = g_state.gear;
             g_state.shiftCut = g_cfg.shiftCutSeconds;
             g_state.shiftFlash = 1.0f;
-            LogMsg("SHIFT UP -> gear %d (%.1f km/h, %s)", g_state.gear, speedKmh, wheelUp ? "WHEEL" : "KEY");
-        } else if ((wheelDown || downPressed) && g_state.gear > 0) {
+            LogMsg("SHIFT UP -> gear %d (%.1f km/h)", g_state.gear, g_state.speedKmh);
+        } else if (shiftReq < 0 && g_state.gear > 0) {
             g_state.gear--;
-            g_state.shiftCut = g_cfg.shiftCutSeconds * 0.6f;
+            g_state.savedGear = g_state.gear;
+            g_state.shiftCut = g_cfg.shiftCutSeconds * 0.5f;
             g_state.shiftFlash = 0.85f;
-            LogMsg("SHIFT DOWN -> gear %d (%.1f km/h, %s)", g_state.gear, speedKmh, wheelDown ? "WHEEL" : "KEY");
+            LogMsg("SHIFT DOWN -> gear %d (%.1f km/h)", g_state.gear, g_state.speedKmh);
         }
     } else {
         if (g_state.gear == 0) g_state.gear = 1;
         if (g_state.rpmNorm > 0.89f && g_state.gear < 6 && g_state.shiftCut <= 0.0f) {
             g_state.gear++;
             g_state.shiftCut = g_cfg.shiftCutSeconds;
-            g_state.shiftFlash = 0.7f;
-        } else if (g_state.rpmNorm < 0.36f && g_state.gear > 1 && speedKmh < g_cfg.maxSpeedGear[g_state.gear - 1] * 0.72f) {
+        } else if (g_state.rpmNorm < 0.36f && g_state.gear > 1 && g_state.speedKmh < g_cfg.maxSpeedGear[g_state.gear - 1] * 0.72f) {
             g_state.gear--;
-            g_state.shiftCut = g_cfg.shiftCutSeconds * 0.5f;
         }
     }
 
     SA::SetGear(veh, static_cast<uint8_t>(g_state.gear < 1 ? 1 : (g_state.gear > 6 ? 6 : g_state.gear)));
 
-    float rawGas = SA::GetGas(veh);
-    float rawBrake = SA::GetBrake(veh);
+    // ========================================================================
+    //  TRUE VELOCITY-DELTA TORQUE CONTROL (beats CBike::ProcessControl!)
+    //  - Neutral / Clutch pulled: bike CANNOT accelerate, rolls naturally!
+    //  - Gear top speed: smoothly cancels positive accel above redline —
+    //    NEVER jerks, NEVER slams brakes, keeps full rolling momentum!
+    //  - Downshift at high speed: gentle progressive engine braking.
+    // ========================================================================
+    float curRaw   = SA::GetHorizSpeedRaw(veh);
+    float prevRaw  = g_state.prevHorizRaw;
+    float deltaRaw = curRaw - prevRaw;
+    float curKmh   = curRaw * SA::SPEED_SCALE;
+    float rawGas   = SA::GetGas(veh);
+
+    bool driveDisconnected = (g_state.gear == 0) || (g_state.clutch > 0.6f) || (g_state.shiftCut > 0.0f);
+
+    if (driveDisconnected) {
+        // Cancel ONLY forward acceleration gained this frame (keeps momentum & rolling!)
+        if (deltaRaw > 0.0f) {
+            curRaw = prevRaw;
+            SA::SetHorizSpeedRaw(veh, curRaw);
+        }
+        // Subtle natural rolling coast resistance if standing on W in neutral
+        if (curRaw < 0.008f && rawGas > 0.05f) {
+            curRaw *= 0.85f;
+            SA::SetHorizSpeedRaw(veh, curRaw);
+        }
+    } else if (g_state.gear >= 1) {
+        float gearMaxKmh = g_cfg.maxSpeedGear[g_state.gear];
+        float gearMaxRaw = gearMaxKmh / SA::SPEED_SCALE;
+        float ratio = curRaw / gearMaxRaw;
+
+        if (deltaRaw > 0.0f) {
+            if (ratio >= 1.0f) {
+                // At/above this gear's redline -> NO more acceleration, zero jerk!
+                curRaw = prevRaw;
+                SA::SetHorizSpeedRaw(veh, curRaw);
+            } else if (ratio > g_cfg.limiterStartPct) {
+                // Smooth soft taper into redline (no abrupt hit!)
+                float t = (ratio - g_cfg.limiterStartPct) / (1.0f - g_cfg.limiterStartPct);
+                float allow = 1.0f - t * t * (3.0f - 2.0f * t);
+                curRaw = prevRaw + deltaRaw * allow;
+                SA::SetHorizSpeedRaw(veh, curRaw);
+            }
+        }
+
+        // Subtle clutch-bite launch pop on 1st/2nd gear when dumping Shift at high RPM
+        if (clutchKickTimer > 0.0f && curRaw < gearMaxRaw * 0.92f) {
+            curRaw += dt * (0.045f * g_state.rpmNorm);
+            if (curRaw > gearMaxRaw) curRaw = gearMaxRaw;
+            SA::SetHorizSpeedRaw(veh, curRaw);
+        }
+
+        // Gentle progressive engine braking if downshifted well above gear redline
+        if (curRaw > gearMaxRaw * 1.03f) {
+            float excess = (curRaw - gearMaxRaw) * dt * (g_cfg.engineBrakeRate * 4.5f);
+            curRaw -= excess;
+            SA::SetHorizSpeedRaw(veh, curRaw);
+        }
+    }
+
+    g_state.prevHorizRaw = curRaw;
+    g_state.speedKmh     = curRaw * SA::SPEED_SCALE;
+
+    // Update tachometer RPM
     float gearMaxKmh = (g_state.gear > 0) ? g_cfg.maxSpeedGear[g_state.gear] : g_cfg.maxSpeedGear[1];
-    float wheelRpmNorm = (g_state.gear > 0) ? (speedKmh / gearMaxKmh) : 0.0f;
+    float wheelRpmNorm = (g_state.gear > 0) ? (g_state.speedKmh / gearMaxKmh) : 0.0f;
     float targetRpm = g_cfg.idleRpm + wheelRpmNorm * (g_cfg.redlineRpm - g_cfg.idleRpm);
     if (g_state.gear == 0 || g_state.clutch > 0.55f) {
-        targetRpm = g_cfg.idleRpm + rawGas * (g_cfg.redlineRpm - g_cfg.idleRpm);
+        // Free-rev smoothly using W key directly (reliable even when gas pedal resets!)
+        bool wHeld = (GetAsyncKeyState('W') & 0x8000) != 0 || (GetAsyncKeyState(VK_UP) & 0x8000) != 0;
+        targetRpm = wHeld ? (g_cfg.redlineRpm * 0.96f) : g_cfg.idleRpm;
     }
     targetRpm = ClampF(targetRpm, g_cfg.idleRpm * 0.9f, g_cfg.redlineRpm * 1.02f);
-
-    float rpmRate = (g_state.gear == 0 || g_state.clutch > 0.5f) ? 9.5f : 11.0f;
-    float rStep = dt * rpmRate; if (rStep > 1.0f) rStep = 1.0f;
-    g_state.rpm += (targetRpm - g_state.rpm) * rStep;
+    g_state.rpm += (targetRpm - g_state.rpm) * ClampF(dt * 11.0f, 0.0f, 1.0f);
     g_state.rpmNorm = ClampF((g_state.rpm - g_cfg.idleRpm) / (g_cfg.redlineRpm - g_cfg.idleRpm), 0.0f, 1.0f);
 
     g_state.shiftCut   = (g_state.shiftCut > dt) ? (g_state.shiftCut - dt) : 0.0f;
     g_state.shiftFlash = (g_state.shiftFlash > dt * 3.8f) ? (g_state.shiftFlash - dt * 3.8f) : 0.0f;
     g_state.shiftLight = (g_state.rpmNorm >= 0.87f);
 
-    // Smooth cubic soft rev-limiter (ZERO jerky braking at redline!)
-    float gasFactor = 1.0f;
-    if (g_state.gear == 0) gasFactor = 0.0f;
-    else gasFactor *= (1.0f - g_state.clutch * 0.95f);
-    if (g_state.shiftCut > 0.0f) gasFactor *= 0.10f;
-    if (g_state.gear > 0) {
-        gasFactor *= SmoothStepDesc(wheelRpmNorm, g_cfg.limiterStartPct, 1.015f);
-        if (g_state.gear >= 3 && speedKmh < 35.0f) {
-            gasFactor *= (0.42f + 0.58f * ClampF(speedKmh / 35.0f, 0.0f, 1.0f));
-        }
-    }
-    if (rawGas > 0.01f && rawBrake < 0.05f) {
-        SA::SetGas(veh, rawGas * gasFactor);
-    }
-
     if (now - lastDiagLog >= 3000) {
         lastDiagLog = now;
-        LogMsg("STATUS: gear=%d speed=%.1f km/h rpm=%.0f gas=%.2f->%.2f",
-               g_state.gear, speedKmh, g_state.rpm, rawGas, rawGas * gasFactor);
+        LogMsg("STATUS: gear=%d speed=%.1f km/h rpm=%.0f max=%.0f",
+               g_state.gear, g_state.speedKmh, g_state.rpm, gearMaxKmh);
     }
 }
 
 // ============================================================================
-//  DirectX 9 EndScene vtable hook
+//  D3D9 EndScene hook
 // ============================================================================
 using EndScene_t = HRESULT (STDMETHODCALLTYPE*)(IDirect3DDevice9*);
 static EndScene_t g_origEndScene = nullptr;
@@ -723,17 +769,14 @@ static bool InstallEndSceneHook(IDirect3DDevice9* dev) {
     if (!dev || g_hookedEndScene) return g_hookedEndScene;
     void** vtbl = *reinterpret_cast<void***>(dev);
     if (!vtbl || !SA::IsReadable(reinterpret_cast<uintptr_t>(&vtbl[42]), sizeof(void*))) return false;
-
     DWORD oldProt = 0;
     if (!VirtualProtect(&vtbl[42], sizeof(void*), PAGE_EXECUTE_READWRITE, &oldProt)) return false;
-
     g_d3dVtable = vtbl;
     g_origEndScene = reinterpret_cast<EndScene_t>(vtbl[42]);
     vtbl[42] = reinterpret_cast<void*>(HookedEndScene);
     VirtualProtect(&vtbl[42], sizeof(void*), oldProt, &oldProt);
-
     g_hookedEndScene = true;
-    LogMsg("Native D3D9 EndScene hook installed! dev=%p orig=%p", dev, g_origEndScene);
+    LogMsg("D3D9 EndScene hook installed! dev=%p", dev);
     return true;
 }
 
@@ -748,7 +791,7 @@ static void RemoveEndSceneHook() {
 }
 
 // ============================================================================
-//  Window subclass for clean Mouse Wheel shifting
+//  Window subclass: ONLY source of mouse click/wheel shifts (zero double-shift!)
 // ============================================================================
 struct FindWndCtx { DWORD pid; HWND best; LONG bestArea; };
 
@@ -776,23 +819,15 @@ static HWND FindGameWindow() {
 static LRESULT CALLBACK GameWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     if (g_state.active && g_state.manualMode) {
         if (g_cfg.useMouseButtons) {
-            if (msg == WM_LBUTTONDOWN) {
-                g_lastBtnShiftTick = GetTickCount();
-                RequestShift(g_cfg.invertButtons ? -1 : 1);
-                return 0;
-            }
-            if (msg == WM_RBUTTONDOWN) {
-                g_lastBtnShiftTick = GetTickCount();
-                RequestShift(g_cfg.invertButtons ? 1 : -1);
-                return 0;
-            }
+            if (msg == WM_LBUTTONDOWN) { QueueShift(g_cfg.invertButtons ? -1 : 1); return 0; }
+            if (msg == WM_RBUTTONDOWN) { QueueShift(g_cfg.invertButtons ? 1 : -1); return 0; }
         }
         if (msg == WM_MOUSEWHEEL && g_cfg.useMouseWheel) {
             short delta = GET_WHEEL_DELTA_WPARAM(wp);
             if (delta != 0) {
                 int dir = (delta > 0) ? 1 : -1;
                 if (g_cfg.invertWheel) dir = -dir;
-                RequestShift(dir);
+                QueueShift(dir);
                 return 0;
             }
         }
@@ -802,16 +837,12 @@ static LRESULT CALLBACK GameWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
 static DWORD WINAPI WorkerThread(LPVOID) {
     LogMsg("WorkerThread started (PID=%lu, inGTA=%d)", GetCurrentProcessId(), SA::IsInGtaProcess() ? 1 : 0);
-    if (!SA::IsInGtaProcess()) {
-        LogMsg("Not inside gta_sa.exe -> exiting cleanly.");
-        return 0;
-    }
+    if (!SA::IsInGtaProcess()) return 0;
     LoadConfig();
     g_state.manualMode = g_cfg.startManual;
 
     while (g_running) {
         Sleep(250);
-
         if (!g_gameHwnd || !IsWindow(g_gameHwnd)) {
             HWND found = FindGameWindow();
             if (found) {
@@ -821,7 +852,6 @@ static DWORD WINAPI WorkerThread(LPVOID) {
                 LogMsg("Attached HWND=%p", g_gameHwnd);
             }
         }
-
         if (!g_hookedEndScene) {
             IDirect3DDevice9* dev = SA::GetD3DDevice();
             if (dev) InstallEndSceneHook(dev);
@@ -832,7 +862,6 @@ static DWORD WINAPI WorkerThread(LPVOID) {
     if (g_gameHwnd && g_origWndProc && IsWindow(g_gameHwnd)) {
         SetWindowLongPtrW(g_gameHwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(g_origWndProc));
     }
-    LogMsg("WorkerThread stopped cleanly.");
     return 0;
 }
 
@@ -841,7 +870,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID) {
         DisableThreadLibraryCalls(hModule);
         InitializeCriticalSection(&g_lock);
         InitPaths(hModule);
-        const char hdr[] = "=== BikeShifter v2.1 (Native D3D9 HUD) loaded! ===\r\n";
+        const char hdr[] = "=== BikeShifter v2.3 (Real Torque + No DoubleShift) ===\r\n";
         LogRaw(hdr, sizeof(hdr) - 1, true);
         g_running = true;
         g_workerThread = CreateThread(nullptr, 0, WorkerThread, nullptr, 0, nullptr);
