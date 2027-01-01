@@ -18,11 +18,11 @@ jobs:
         with:
           arch: x86
 
-      - name: Compile BikeShifter.asi (compact Win7 static build)
+      - name: Compile modular BikeShifter.asi (Win7 static build)
         shell: cmd
         run: |
           if not exist build mkdir build
-          cl /nologo /LD /O1 /MT /std:c++17 /EHsc /Gy /DUNICODE /D_UNICODE /DWIN32 /D_WIN32_WINNT=0x0601 /DWINVER=0x0601 src\BikeShifter.cpp /Fo:build\ /Fe:build\BikeShifter.asi /link user32.lib gdi32.lib kernel32.lib /OPT:REF /OPT:ICF /SUBSYSTEM:WINDOWS,6.01
+          cl /nologo /LD /O1 /MT /std:c++17 /EHsc /Gy /DUNICODE /D_UNICODE /DWIN32 /D_WIN32_WINNT=0x0601 /DWINVER=0x0601 src\config.cpp src\sound.cpp src\traffic.cpp src\gearbox.cpp src\hud.cpp src\main.cpp /Fo:build\ /Fe:build\BikeShifter.asi /link user32.lib gdi32.lib kernel32.lib winmm.lib /OPT:REF /OPT:ICF /SUBSYSTEM:WINDOWS,6.01
 
       - name: Package release files
         shell: pwsh
